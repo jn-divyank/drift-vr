@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Orbit</title>
+<style>
+  :root { --ink: #03040c; --mist: #8fa3c4; --ember: #e8a05c; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: var(--ink); }
+  canvas { display: block; }
+
+  #hud {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    padding: 20px 22px 24px;
+    font: 400 12px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    letter-spacing: 0.06em; color: var(--mist);
+    display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 20px; pointer-events: none; text-transform: lowercase;
+  }
+  #keys { opacity: 0.55; max-width: 100ch; }
+  #keys b { color: #cfd9ea; font-weight: 500; }
+  #keys a {
+    pointer-events: auto; color: var(--ember); text-decoration: none;
+    border-bottom: 1px solid rgba(232,160,92,0.3);
+  }
+  #keys a:hover { border-bottom-color: var(--ember); }
+
+  #enter {
+    pointer-events: auto; font: inherit; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--ink); background: var(--ember);
+    border: 0; border-radius: 2px; padding: 13px 26px; cursor: pointer;
+    white-space: nowrap; transition: background 160ms ease, transform 160ms ease;
+  }
+  #enter:hover { background: #f5b673; }
+  #enter:active { transform: translateY(1px); }
+  #enter:focus-visible { outline: 2px solid #cfd9ea; outline-offset: 3px; }
+  #enter[disabled] {
+    background: transparent; color: var(--mist);
+    border: 1px solid rgba(143,163,196,0.3); cursor: default; opacity: 0.7;
+  }
+  @media (max-width: 640px) {
+    #hud { flex-direction: column; align-items: stretch; }
+    #enter { width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) { #enter { transition: none; } }
+</style>
+</head>
+<body>
+
+<div id="hud">
+  <div id="keys">
+    <b>wasd</b> move &nbsp; <b>q/e</b> down/up &nbsp; <b>drag</b> look &nbsp; <b>shift</b> faster<br>
+    headset: <b>trigger</b> aim + release to jump &nbsp; <b>left stick</b> glide &nbsp; <b>right stick</b> turn / rise<br>
+    <a href="./index.html">&larr; drift</a>
+  </div>
+  <button id="enter" disabled>checking headset</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x03040c, 1);
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.25;
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType("local-floor");
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+
+  // Near plane stays tight for hands; far plane has to swallow the
+  // starfield. 0.15 -> 6000 keeps depth precision comfortable.
+  const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.15, 6000);
+  camera.position.set(0, 1.6, 0);
+
+  const rig = new THREE.Group();
+  rig.position.set(0, 42, 300);
+  rig.add(camera);
+  scene.add(rig);
+
+  const ANISO = renderer.capabilities.getMaxAnisotropy();
+
+  // =================================================================
+  // Textures — all drawn at runtime. Nothing to load, nothing to 404.
+  // =================================================================
+  function dotTexture() {
+    const size = 128;
+    const c = document.createElement("canvas");
+    c.width = c.height = size;
+    const ctx = c.getContext("2d");
+    const g = ctx.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+    g.addColorStop(0.0, "rgba(255,255,255,1)");
+    g.addColorStop(0.2, "rgba(255,255,255,0.85)");
+    g.addColorStop(0.5, "rgba(255,255,255,0.25)");
+    g.addColorStop(1.0, "rgba(255,255,255,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+    const t = new THREE.CanvasTexture(c);
+    t.needsUpdate = true;
+    return t;
+  }
+  const SPRITE = dotTexture();
+
+  // Bands wobble on an integer frequency so the left and right edges of
+  // the map still line up once it's wrapped around the sphere.
+  function planetTexture() {
+    const W = 2048, H = 1024;
+    const c = document.createElement("canvas");
+    c.width = W; c.height = H;
+    const g = c.getContext("2d");
+
+    const ramp = g.createLinearGradient(0, 0, 0, H);
+    ramp.addColorStop(0.00, "#101a30");
+    ramp.addColorStop(0.14, "#25406b");
+    ramp.addColorStop(0.32, "#6f8bab");
+    ramp.addColorStop(0.46, "#d9c8a4");
+    ramp.addColorStop(0.55, "#c98d5a");
+    ramp.addColorStop(0.68, "#8a5f52");
+    ramp.addColorStop(0.86, "#25406b");
+    ramp.addColorStop(1.00, "#101a30");
+    g.fillStyle = ramp;
+    g.fillRect(0, 0, W, H);
+
+    // Discrete belts first. The ramp alone gives a smooth blend that reads
+    // as wood grain; a gas giant needs edges between its latitudes.
+    const BELT = ["#1a2c4e", "#3a5c8c", "#7e97b4", "#e0d0ae", "#c9a271",
+                  "#b5714a", "#8a5546", "#6d7f9c"];
+    let y = 0;
+    while (y < H) {
+      const hgt = H * (0.014 + Math.random() * 0.055);
+      const tint = BELT[Math.floor(Math.random() * BELT.length)];
+      const amp = 3 + Math.random() * 12;
+      const freq = 1 + Math.floor(Math.random() * 4);
+      const phase = Math.random() * Math.PI * 2;
+      g.globalAlpha = 0.10 + Math.random() * 0.26;
+      g.fillStyle = tint;
+      g.beginPath();
+      for (let x = 0; x <= W; x += 24) {
+        const yy = y + Math.sin((x / W) * Math.PI * 2 * freq + phase) * amp;
+        if (x === 0) g.moveTo(x, yy); else g.lineTo(x, yy);
+      }
+      for (let x = W; x >= 0; x -= 24) {
+        const yy = y + hgt + Math.sin((x / W) * Math.PI * 2 * freq + phase + 1.7) * amp;
+        g.lineTo(x, yy);
+      }
+      g.closePath();
+      g.fill();
+      y += hgt;
+    }
+    g.globalAlpha = 1;
+
+    for (let i = 0; i < 1400; i++) {
+      const y = Math.random() * H;
+      const amp = 3 + Math.random() * 14;
+      const freq = 1 + Math.floor(Math.random() * 5);
+      const phase = Math.random() * Math.PI * 2;
+      g.strokeStyle = Math.random() < 0.5
+        ? "rgba(255,244,224," + (0.02 + Math.random() * 0.05) + ")"
+        : "rgba(8,12,26," + (0.02 + Math.random() * 0.06) + ")";
+      g.lineWidth = 1 + Math.random() * 7;
+      g.beginPath();
+      for (let x = 0; x <= W; x += 24) {
+        const yy = y + Math.sin((x / W) * Math.PI * 2 * freq + phase) * amp;
+        if (x === 0) g.moveTo(x, yy); else g.lineTo(x, yy);
+      }
+      g.stroke();
+    }
+
+    // Storms. Drawn three times so one straddling the seam still closes.
+    function storm(cx, cy, rx, ry, tint) {
+      for (const dx of [-W, 0, W]) {
+        const grad = g.createRadialGradient(cx + dx, cy, 0, cx + dx, cy, rx);
+        grad.addColorStop(0, tint);
+        grad.addColorStop(1, "rgba(0,0,0,0)");
+        g.save();
+        g.translate(cx + dx, cy);
+        g.scale(1, ry / rx);
+        g.translate(-(cx + dx), -cy);
+        g.fillStyle = grad;
+        g.beginPath();
+        g.arc(cx + dx, cy, rx, 0, Math.PI * 2);
+        g.fill();
+        g.restore();
+      }
+    }
+    storm(W * 0.34, H * 0.58, 190, 96, "rgba(206,96,58,0.55)");
+    storm(W * 0.72, H * 0.44, 120, 62, "rgba(238,222,190,0.4)");
+    storm(W * 0.12, H * 0.37, 88, 44, "rgba(150,186,214,0.35)");
+
+    const t = new THREE.CanvasTexture(c);
+    t.wrapS = THREE.RepeatWrapping;
+    t.anisotropy = ANISO;
+    t.encoding = THREE.sRGBEncoding;
+    t.needsUpdate = true;
+    return t;
+  }
+
+  function cloudTexture() {
+    const S = 512;
+    const c = document.createElement("canvas");
+    c.width = c.height = S;
+    const g = c.getContext("2d");
+    for (let i = 0; i < 26; i++) {
+      const x = S * (0.2 + Math.random() * 0.6);
+      const y = S * (0.2 + Math.random() * 0.6);
+      const r = S * (0.08 + Math.random() * 0.26);
+      const grad = g.createRadialGradient(x, y, 0, x, y, r);
+      grad.addColorStop(0, "rgba(255,255,255,0.16)");
+      grad.addColorStop(1, "rgba(255,255,255,0)");
+      g.fillStyle = grad;
+      g.fillRect(0, 0, S, S);
+    }
+    // Fade the border so the quad's edge never shows as a hard square.
+    const vig = g.createRadialGradient(S/2, S/2, S * 0.2, S/2, S/2, S * 0.5);
+    vig.addColorStop(0, "rgba(0,0,0,0)");
+    vig.addColorStop(1, "rgba(0,0,0,1)");
+    g.globalCompositeOperation = "destination-out";
+    g.fillStyle = vig;
+    g.fillRect(0, 0, S, S);
+    const t = new THREE.CanvasTexture(c);
+    t.needsUpdate = true;
+    return t;
+  }
+  const CLOUD = cloudTexture();
+
+  function points(count, size, opacity, parent, fill) {
+    const pos = new Float32Array(count * 3);
+    const col = new Float32Array(count * 3);
+    const c = new THREE.Color();
+    for (let i = 0; i < count; i++) fill(i, pos, col, c, i * 3);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+    const mat = new THREE.PointsMaterial({
+      size: size, map: SPRITE, vertexColors: true, transparent: true,
+      opacity: opacity, blending: THREE.AdditiveBlending, depthWrite: false,
+      sizeAttenuation: true
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    parent.add(pts);
+    return pts;
+  }
+
+  // =================================================================
+  // The star — one hard light, plus sprites standing in for the glare
+  // a real lens would give you.
+  // =================================================================
+  const STAR_DIR = new THREE.Vector3(0.86, 0.30, 0.12).normalize();
+
+  // r128 predates colour management, so material colours below are read as
+  // linear, not sRGB. Anything with a "normal looking" hex blows straight
+  // to white under this light — the rock albedos are deliberately near-black.
+  const sun = new THREE.DirectionalLight(0xfff0d4, 1.9);
+  sun.position.copy(STAR_DIR).multiplyScalar(1000);
+  scene.add(sun);
+  scene.add(new THREE.AmbientLight(0x1c2846, 0.55));
+
+  function glare(scale, color, opacity) {
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: SPRITE, color: color, transparent: true, opacity: opacity,
+      blending: THREE.AdditiveBlending, depthWrite: false
+    }));
+    s.position.copy(STAR_DIR).multiplyScalar(4200);
+    s.scale.set(scale, scale, 1);
+    scene.add(s);
+  }
+  glare(1500, 0xffe9c0, 0.30);
+  glare(560, 0xfff3dc, 0.55);
+  glare(150, 0xffffff, 0.95);
+
+  // =================================================================
+  // The system — planet, rings, moons and rubble all share one tilted
+  // equatorial plane, so they're built inside a single rotated group.
+  // =================================================================
+  const R = 65;
+  const system = new THREE.Group();
+  system.rotation.set(-0.28, 0, 0.19);
+  scene.add(system);
+
+  const planet = new THREE.Mesh(
+    new THREE.SphereGeometry(R, 96, 64),
+    new THREE.MeshStandardMaterial({ map: planetTexture(), roughness: 1, metalness: 0 })
+  );
+  system.add(planet);
+
+  // Rim light. Backfaces only: the planet hides the shell's interior, so
+  // all we ever see is the annulus poking out past the silhouette.
+  //
+  // Two things this has to get right. The backface normal points away from
+  // the eye, so the facing term is negative and has to be abs()'d before
+  // it means anything — clamping it to zero just paints a flat disc. And
+  // the glow has to die on the night side, or the planet wears a hoop.
+  const ATMO_VERT = [
+    "varying vec3 vNormal;",
+    "varying vec3 vWorld;",
+    "varying vec3 vView;",
+    "void main() {",
+    "  vNormal = normalize(normalMatrix * normal);",
+    "  vWorld = normalize(mat3(modelMatrix) * normal);",
+    "  vec4 mv = modelViewMatrix * vec4(position, 1.0);",
+    "  vView = mv.xyz;",
+    "  gl_Position = projectionMatrix * mv;",
+    "}"
+  ].join("\n");
+
+  const ATMO_FRAG = [
+    "uniform vec3 glowColor;",
+    "uniform vec3 sunDir;",
+    "uniform float power;",
+    "uniform float intensity;",
+    "varying vec3 vNormal;",
+    "varying vec3 vWorld;",
+    "varying vec3 vView;",
+    "void main() {",
+    // 1 straight through the middle, 0 at the shell's own limb — so the
+    // halo is densest against the planet's edge and thins outward.
+    "  float facing = abs(dot(normalize(-vView), vNormal));",
+    "  float lit = smoothstep(-0.28, 0.42, dot(vWorld, sunDir));",
+    "  float a = pow(facing, power) * intensity * lit;",
+    "  gl_FragColor = vec4(glowColor, clamp(a, 0.0, 1.0));",
+    "}"
+  ].join("\n");
+
+  function shell(scale, color, power, intensity) {
+    const m = new THREE.Mesh(
+      new THREE.SphereGeometry(R * scale, 64, 48),
+      new THREE.ShaderMaterial({
+        uniforms: {
+          glowColor: { value: new THREE.Color(color) },
+          sunDir: { value: STAR_DIR.clone() },
+          power: { value: power },
+          intensity: { value: intensity }
+        },
+        vertexShader: ATMO_VERT,
+        fragmentShader: ATMO_FRAG,
+        side: THREE.BackSide, blending: THREE.AdditiveBlending,
+        transparent: true, depthWrite: false
+      })
+    );
+    system.add(m);
+  }
+  shell(1.10, 0x7cc6ea, 1.7, 2.1);
+  shell(1.30, 0x4184c8, 1.3, 0.75);
+
+  // Ring bands: [inner, outer, count, size, opacity]. The narrow, dim
+  // band is the division — a gap reads as structure, not as absence.
+  //
+  // Grain size is the whole game here. Fewer, fatter points and the rings
+  // read as scattered salt; these counts are what makes them pour.
+  const RING_BANDS = [
+    [ 86, 104, 22000, 1.5, 0.40],
+    [104, 129, 32000, 1.4, 0.55],
+    [129, 135,  3200, 1.3, 0.16],
+    [139, 166, 36000, 1.5, 0.58],
+    [166, 182, 17000, 1.6, 0.38],
+    [186, 194,  7000, 1.7, 0.22]
+  ];
+
+  const ringSpin = [];
+  for (const [inner, outer, count, size, opacity] of RING_BANDS) {
+    const band = new THREE.Group();
+    system.add(band);
+    points(count, size, opacity, band, function (i, pos, col, c, o) {
+      const r = inner + Math.random() * (outer - inner);
+      const a = Math.random() * Math.PI * 2;
+      pos[o]   = Math.cos(a) * r;
+      pos[o+1] = (Math.random() - 0.5) * 0.9;
+      pos[o+2] = Math.sin(a) * r;
+      // Fine ringlets: brightness banded by radius rather than random.
+      const fine = 0.55 + 0.45 * Math.pow(Math.abs(Math.sin(r * 0.55)), 0.7);
+      c.setHSL(0.09 + Math.random() * 0.035, 0.30 + Math.random() * 0.22,
+               (0.44 + Math.random() * 0.26) * fine);
+      col[o] = c.r; col[o+1] = c.g; col[o+2] = c.b;
+    });
+    // Inner rock laps outer rock. Kepler, near enough.
+    const mid = (inner + outer) / 2;
+    ringSpin.push([band, 46 / Math.pow(mid, 1.5)]);
+  }
+
+  // --- Moons and rubble -------------------------------------------
+  const orbiters = [];
+  const _axis = new THREE.Vector3();
+  const _tilt = new THREE.Quaternion();
+
+  function orbiter(mesh, radius, incline, node, speed, spin) {
+    _axis.set(Math.cos(node), 0, Math.sin(node)).normalize();
+    const tilt = new THREE.Quaternion().setFromAxisAngle(_axis, incline);
+    system.add(mesh);
+    orbiters.push({
+      mesh: mesh, r: radius, tilt: tilt, a: Math.random() * Math.PI * 2,
+      speed: speed, spin: spin
+    });
+    return mesh;
+  }
+
+  const moonMat = new THREE.MeshStandardMaterial({ color: 0x2a2d33, roughness: 0.95, flatShading: true });
+  orbiter(new THREE.Mesh(new THREE.DodecahedronGeometry(7.5, 2), moonMat), 250, 0.14, 0.6, 0.055, 0.10);
+  orbiter(new THREE.Mesh(new THREE.DodecahedronGeometry(4.4, 2), moonMat.clone()), 352, -0.32, 2.1, 0.033, 0.16);
+  orbiter(new THREE.Mesh(new THREE.DodecahedronGeometry(2.6, 1), moonMat.clone()), 208, 0.45, 4.4, 0.070, 0.28);
+
+  // Rubble is dark. Left any lighter it reads as paper scraps, not rock.
+  const rockMat = new THREE.MeshStandardMaterial({ color: 0x0d0b08, roughness: 1, flatShading: true });
+  const rockGeo = [
+    new THREE.DodecahedronGeometry(1, 0),
+    new THREE.IcosahedronGeometry(1, 0),
+    new THREE.TetrahedronGeometry(1.3, 0)
+  ];
+  for (let i = 0; i < 70; i++) {
+    const g = rockGeo[i % rockGeo.length];
+    const m = new THREE.Mesh(g, rockMat);
+    const s = 0.8 + Math.random() * 2.9;
+    m.scale.set(s, s * (0.6 + Math.random() * 0.6), s * (0.7 + Math.random() * 0.5));
+    const r = 200 + Math.random() * 145;
+    orbiter(m, r, (Math.random() - 0.5) * 0.7, Math.random() * Math.PI * 2,
+            120 / Math.pow(r, 1.5), 0.2 + Math.random() * 0.8);
+  }
+
+  // =================================================================
+  // Backdrop — stars, then nebula, then dust close enough to shear past
+  // you. Without that last layer, moving out here reads as standing still.
+  // =================================================================
+  points(12000, 3.4, 0.9, scene, function (i, pos, col, c, o) {
+    const r = 2200 + Math.random() * 2000;
+    const th = Math.random() * Math.PI * 2;
+    const ph = Math.acos(2 * Math.random() - 1);
+    pos[o]   = r * Math.sin(ph) * Math.cos(th);
+    pos[o+1] = r * Math.cos(ph);
+    pos[o+2] = r * Math.sin(ph) * Math.sin(th);
+    const warm = Math.random() < 0.22;
+    c.setHSL(warm ? 0.08 : 0.58 + Math.random() * 0.06,
+             warm ? 0.45 : 0.35, 0.45 + Math.random() * 0.35);
+    col[o] = c.r; col[o+1] = c.g; col[o+2] = c.b;
+  });
+
+  const NEBULA = [0x6a4c93, 0x2a7f8f, 0x8c3f6d, 0x3d4f9e];
+  for (let i = 0; i < 9; i++) {
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: CLOUD, color: NEBULA[i % NEBULA.length], transparent: true,
+      opacity: 0.20 + Math.random() * 0.16, blending: THREE.AdditiveBlending,
+      depthWrite: false
+    }));
+    const r = 1900 + Math.random() * 1400;
+    const th = Math.random() * Math.PI * 2;
+    const ph = Math.acos(2 * Math.random() - 1);
+    s.position.set(r * Math.sin(ph) * Math.cos(th), r * Math.cos(ph) * 0.7, r * Math.sin(ph) * Math.sin(th));
+    const sc = 1300 + Math.random() * 1500;
+    s.scale.set(sc, sc, 1);
+    scene.add(s);
+  }
+
+  const MOTES = points(2200, 1.1, 0.55, scene, function (i, pos, col, c, o) {
+    pos[o]   = (Math.random() - 0.5) * 900;
+    pos[o+1] = (Math.random() - 0.5) * 620;
+    pos[o+2] = (Math.random() - 0.5) * 900;
+    c.setHSL(0.09 + Math.random() * 0.06, 0.5, 0.5 + Math.random() * 0.25);
+    col[o] = c.r; col[o+1] = c.g; col[o+2] = c.b;
+  });
+
+  // =================================================================
+  // Movement helpers
+  // =================================================================
+  const UP = new THREE.Vector3(0, 1, 0);
+  const _fwd = new THREE.Vector3();
+  const _right = new THREE.Vector3();
+  const _head = new THREE.Vector3();
+  const _quat = new THREE.Quaternion();
+
+  // In XR the headset drives an internal camera; reading position off the
+  // matrix avoids three.js recomputing it from stale local transforms.
+  function headPosition(out) {
+    if (renderer.xr.isPresenting) {
+      try {
+        out.setFromMatrixPosition(renderer.xr.getCamera(camera).matrixWorld);
+        return out;
+      } catch (e) { /* fall through */ }
+    }
+    camera.updateWorldMatrix(true, false);
+    out.setFromMatrixPosition(camera.matrixWorld);
+    return out;
+  }
+
+  function headForward(out) {
+    if (renderer.xr.isPresenting) {
+      try {
+        _quat.setFromRotationMatrix(renderer.xr.getCamera(camera).matrixWorld);
+        out.set(0, 0, -1).applyQuaternion(_quat);
+        return out;
+      } catch (e) { /* fall through */ }
+    }
+    camera.getWorldDirection(out);
+    return out;
+  }
+
+  function glide(strafe, forward, dist) {
+    headForward(_fwd);
+    _fwd.y = 0;
+    if (_fwd.lengthSq() < 1e-6) return;
+    _fwd.normalize();
+    _right.crossVectors(_fwd, UP).normalize();
+    rig.position.addScaledVector(_fwd, -forward * dist);
+    rig.position.addScaledVector(_right, strafe * dist);
+  }
+
+  function rotateRig(angle) {
+    headPosition(_head);
+    rig.position.sub(_head);
+    rig.position.applyAxisAngle(UP, angle);
+    rig.position.add(_head);
+    rig.rotation.y += angle;
+  }
+
+  // =================================================================
+  // Teleport — point anywhere, release, arrive. Works in full 3D, so
+  // aiming up carries you up. No thumbstick involved.
+  // =================================================================
+  const REACH = 75;
+
+  const beamGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1)
+  ]);
+  const beamMat = new THREE.LineBasicMaterial({
+    color: 0xe8a05c, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending
+  });
+
+  const marker = new THREE.Group();
+  marker.add(
+    new THREE.Mesh(
+      new THREE.SphereGeometry(0.7, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0xffd9a8, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false })
+    ),
+    new THREE.Mesh(
+      new THREE.RingGeometry(1.6, 2.0, 32),
+      new THREE.MeshBasicMaterial({ color: 0xe8a05c, side: THREE.DoubleSide, transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false })
+    )
+  );
+  marker.visible = false;
+  scene.add(marker);
+
+  const controllers = [];
+  let aiming = null;
+  const _cpos = new THREE.Vector3();
+  const _cdir = new THREE.Vector3();
+
+  for (let i = 0; i < 2; i++) {
+    const ctrl = renderer.xr.getController(i);
+    const beam = new THREE.Line(beamGeo, beamMat);
+    beam.scale.z = REACH;
+    beam.visible = false;
+    ctrl.add(beam);
+
+    ctrl.addEventListener("selectstart", function () {
+      aiming = ctrl;
+      beam.visible = true;
+      marker.visible = true;
+    });
+    ctrl.addEventListener("selectend", function () {
+      beam.visible = false;
+      marker.visible = false;
+      if (aiming === ctrl) {
+        headPosition(_head);
+        rig.position.add(marker.position.clone().sub(_head));
+        aiming = null;
+      }
+    });
+
+    rig.add(ctrl);
+    controllers.push(ctrl);
+  }
+
+  function updateAim() {
+    if (!aiming) return;
+    aiming.getWorldPosition(_cpos);
+    aiming.getWorldDirection(_cdir);      // controller -Z, reliably decomposed
+    marker.position.copy(_cpos).addScaledVector(_cdir, -REACH);
+    headPosition(_head);
+    marker.lookAt(_head);
+  }
+
+  // =================================================================
+  // Thumbsticks — layout differs across runtimes, so try the standard
+  // pair and fall back to the alternate rather than assuming.
+  // =================================================================
+  function stick(gp) {
+    const a = gp.axes;
+    let x = 0, y = 0;
+    if (a.length >= 4) { x = a[2]; y = a[3]; }
+    if (Math.abs(x) < 0.1 && Math.abs(y) < 0.1 && a.length >= 2) { x = a[0]; y = a[1]; }
+    return [x, y];
+  }
+
+  let turnLatch = false;
+  const SNAP = Math.PI / 6;
+  const SPEED = 48;
+
+  function vrInput(dt) {
+    const session = renderer.xr.getSession();
+    if (!session) return;
+
+    let mx = 0, mz = 0, lift = 0, turn = 0;
+
+    for (const src of session.inputSources) {
+      if (!src.gamepad || !src.gamepad.axes) continue;
+      const s = stick(src.gamepad);
+      if (src.handedness === "right") {
+        turn = Math.abs(s[0]) > 0.7 ? Math.sign(s[0]) : 0;
+        if (Math.abs(s[1]) > 0.15) lift = -s[1];
+      } else {
+        if (Math.abs(s[0]) > 0.15) mx = s[0];
+        if (Math.abs(s[1]) > 0.15) mz = s[1];
+      }
+    }
+
+    if (turn !== 0 && !turnLatch) { rotateRig(-turn * SNAP); turnLatch = true; }
+    if (turn === 0) turnLatch = false;
+
+    if (mx || mz) glide(mx, mz, SPEED * dt);
+    if (lift) rig.position.y += lift * SPEED * dt;
+  }
+
+  // =================================================================
+  // Desktop controls
+  // =================================================================
+  const keys = Object.create(null);
+  addEventListener("keydown", e => { keys[e.code] = true; });
+  addEventListener("keyup", e => { keys[e.code] = false; });
+
+  let yaw = 0, pitch = 0, dragging = false, lx = 0, ly = 0;
+  const cv = renderer.domElement;
+  cv.addEventListener("pointerdown", e => { dragging = true; lx = e.clientX; ly = e.clientY; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener("pointerup", () => { dragging = false; });
+  cv.addEventListener("pointermove", e => {
+    if (!dragging) return;
+    yaw -= (e.clientX - lx) * 0.0032;
+    pitch -= (e.clientY - ly) * 0.0032;
+    pitch = Math.max(-1.35, Math.min(1.35, pitch));
+    lx = e.clientX; ly = e.clientY;
+  });
+
+  function desktopInput(dt) {
+    camera.rotation.set(pitch, yaw, 0, "YXZ");
+    const speed = (keys.ShiftLeft || keys.ShiftRight ? 130 : 45) * dt;
+    let f = 0, s = 0;
+    if (keys.KeyW || keys.ArrowUp) f -= 1;
+    if (keys.KeyS || keys.ArrowDown) f += 1;
+    if (keys.KeyA || keys.ArrowLeft) s -= 1;
+    if (keys.KeyD || keys.ArrowRight) s += 1;
+    if (f || s) glide(s, f, speed);
+    if (keys.KeyE) rig.position.y += speed;
+    if (keys.KeyQ) rig.position.y -= speed;
+  }
+
+  // =================================================================
+  // Loop — everything here turns. Nothing here is simulated; the rates
+  // are just chosen so no two things ever line up twice.
+  // =================================================================
+  const _op = new THREE.Vector3();
+  const clock = new THREE.Clock();
+
+  renderer.setAnimationLoop(function () {
+    const dt = Math.min(clock.getDelta(), 0.1);
+    const t = clock.elapsedTime;
+
+    if (renderer.xr.isPresenting) {
+      vrInput(dt);
+      updateAim();
+    } else {
+      desktopInput(dt);
+    }
+
+    planet.rotation.y += dt * 0.03;
+    for (const [band, rate] of ringSpin) band.rotation.y += dt * rate;
+
+    for (const o of orbiters) {
+      o.a += o.speed * dt;
+      _op.set(Math.cos(o.a) * o.r, 0, Math.sin(o.a) * o.r).applyQuaternion(o.tilt);
+      o.mesh.position.copy(_op);
+      o.mesh.rotation.y += dt * o.spin;
+      o.mesh.rotation.x += dt * o.spin * 0.4;
+    }
+
+    MOTES.rotation.y = t * 0.002;
+
+    if (marker.visible) marker.scale.setScalar(1 + Math.sin(t * 6) * 0.08);
+
+    renderer.render(scene, camera);
+  });
+
+  addEventListener("resize", function () {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // =================================================================
+  // Enter VR
+  // =================================================================
+  const btn = document.getElementById("enter");
+  if (!navigator.xr) {
+    btn.textContent = "no webxr in this browser";
+  } else {
+    navigator.xr.isSessionSupported("immersive-vr").then(function (ok) {
+      if (!ok) { btn.textContent = "no headset detected"; return; }
+      btn.disabled = false;
+      btn.textContent = "enter vr";
+    }).catch(function () { btn.textContent = "webxr blocked here"; });
+  }
+
+  btn.addEventListener("click", function () {
+    if (renderer.xr.isPresenting) { renderer.xr.getSession().end(); return; }
+    navigator.xr.requestSession("immersive-vr", {
+      optionalFeatures: ["local-floor", "bounded-floor"]
+    }).then(function (session) {
+      btn.textContent = "exit vr";
+      session.addEventListener("end", function () { btn.textContent = "enter vr"; });
+      renderer.xr.setSession(session);
+    }).catch(function (err) {
+      btn.textContent = "couldn't start: " + err.name;
+    });
+  });
+})();
+</script>
+</body>
+</html>
