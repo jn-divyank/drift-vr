@@ -1,0 +1,1137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Glasshouse</title>
+<style>
+  :root { --ink: #0b0d0c; --mist: #a8b4a6; --ember: #e8a05c; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: var(--ink); }
+  canvas { display: block; }
+
+  #hud {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    padding: 20px 22px 24px;
+    font: 400 12px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    letter-spacing: 0.06em; color: var(--mist);
+    display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 20px; pointer-events: none; text-transform: lowercase;
+  }
+  #keys { opacity: 0.55; max-width: 100ch; }
+  #keys b { color: #dbe4d8; font-weight: 500; }
+  #keys a {
+    pointer-events: auto; color: var(--ember); text-decoration: none;
+    border-bottom: 1px solid rgba(232,160,92,0.3);
+  }
+  #keys a:hover { border-bottom-color: var(--ember); }
+
+  #enter {
+    pointer-events: auto; font: inherit; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--ink); background: var(--ember);
+    border: 0; border-radius: 2px; padding: 13px 26px; cursor: pointer;
+    white-space: nowrap; transition: background 160ms ease, transform 160ms ease;
+  }
+  #enter:hover { background: #f5b673; }
+  #enter:active { transform: translateY(1px); }
+  #enter:focus-visible { outline: 2px solid #dbe4d8; outline-offset: 3px; }
+  #enter[disabled] {
+    background: transparent; color: var(--mist);
+    border: 1px solid rgba(168,180,166,0.3); cursor: default; opacity: 0.7;
+  }
+
+  #boot {
+    position: fixed; inset: 0; display: grid; place-items: center;
+    background: var(--ink); color: var(--mist); z-index: 5;
+    font: 400 12px/1.6 ui-monospace, Menlo, Consolas, monospace;
+    letter-spacing: 0.14em; text-transform: lowercase;
+    transition: opacity 500ms ease;
+  }
+  #boot.gone { opacity: 0; pointer-events: none; }
+
+  @media (max-width: 640px) {
+    #hud { flex-direction: column; align-items: stretch; }
+    #enter { width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) { #enter { transition: none; } }
+</style>
+</head>
+<body>
+
+<div id="boot">growing</div>
+
+<div id="hud">
+  <div id="keys">
+    <b>wasd</b> move &nbsp; <b>q/e</b> down/up &nbsp; <b>drag</b> look &nbsp; <b>shift</b> faster<br>
+    headset: <b>trigger</b> aim + release to jump &nbsp; <b>left stick</b> walk &nbsp; <b>right stick</b> turn / rise<br>
+    <a href="./index.html">&larr; drift</a> &nbsp; <a href="./orbit.html">&larr; orbit</a>
+  </div>
+  <button id="enter" disabled>checking headset</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // ===================================================================
+  // A 3D gaussian splat renderer.
+  //
+  // Every point is an anisotropic 3D gaussian — a squashed, rotated blob
+  // with its own colour and opacity. Each frame the 3D covariance is
+  // projected into a 2D screen-space covariance, the quad is stretched
+  // along that ellipse's own axes, and the fragment shader fades it out
+  // as a gaussian. Sorted back to front and alpha composited, thousands
+  // of these resolve into surfaces that hold detail far below the size
+  // of a triangle you'd have been willing to author by hand.
+  //
+  // This is the same technique the captured-splat scenes use. What it
+  // isn't is a capture: nothing here was photographed. Every gaussian
+  // below is placed by the generator further down, and lit at build
+  // time, because splats carry their shading baked into the colour.
+  // ===================================================================
+
+  const params = new URLSearchParams(location.search);
+  const BUDGET = Math.max(20000, Math.min(400000,
+    parseInt(params.get("splats") || "165000", 10) || 165000));
+  // Light adds without bound, so the glow pass is the one thing that can
+  // wash the whole room out. Exposed for tuning, and for turning off.
+  const GLOW_GAIN = Math.max(0, Math.min(4, parseFloat(params.get("glow") || "1")));
+
+  // Budget is spent by thinning every population at build time, not by
+  // sampling a finished scene. Subsampling splats uniformly destroys the
+  // composition — the ferns go first, because there are the most of them.
+  const DENSITY = BUDGET / 165000;
+  function N(x) { return Math.max(1, Math.round(x * DENSITY)); }
+
+  const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x0b0d0c, 1);
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType("local-floor");
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 120);
+  camera.position.set(0, 1.6, 0);
+
+  const rig = new THREE.Group();
+  rig.position.set(0, 0, 7.5);
+  rig.add(camera);
+  scene.add(rig);
+
+  // --- Splat store ---------------------------------------------------
+  // Built as plain arrays, frozen into textures once the world is grown.
+  const B = { pos: [], cov: [], col: [] };   // cov: 6 floats, col: rgb + opacity
+  const G = { pos: [], cov: [], col: [] };   // the additive pass: light, glow
+
+  const _v = new THREE.Vector3();
+  const _q = new THREE.Quaternion();
+  const _mat = new THREE.Matrix3();
+  const X_AXIS = new THREE.Vector3(1, 0, 0);
+
+  // Covariance of a gaussian scaled by (sx,sy,sz) then rotated by q.
+  // Sigma = R S S^T R^T, and only the six unique terms are kept.
+  const _m4 = new THREE.Matrix4();
+  function covariance(sx, sy, sz, q, out) {
+    _mat.setFromMatrix4(_m4.makeRotationFromQuaternion(q));
+    const e = _mat.elements;               // column-major
+    const m00 = e[0] * sx, m01 = e[3] * sy, m02 = e[6] * sz;
+    const m10 = e[1] * sx, m11 = e[4] * sy, m12 = e[7] * sz;
+    const m20 = e[2] * sx, m21 = e[5] * sy, m22 = e[8] * sz;
+    out[0] = m00*m00 + m01*m01 + m02*m02;  // xx
+    out[1] = m00*m10 + m01*m11 + m02*m12;  // xy
+    out[2] = m00*m20 + m01*m21 + m02*m22;  // xz
+    out[3] = m10*m10 + m11*m11 + m12*m12;  // yy
+    out[4] = m10*m20 + m11*m21 + m12*m22;  // yz
+    out[5] = m20*m20 + m21*m21 + m22*m22;  // zz
+    return out;
+  }
+
+  const _cov = new Float32Array(6);
+
+  // The workhorse. dir orients the splat's long axis; pass null for round.
+  function splat(store, px, py, pz, sx, sy, sz, dir, r, g, b, a) {
+    if (dir) {
+      _v.set(dir.x, dir.y, dir.z);
+      if (_v.lengthSq() < 1e-12) _q.identity();
+      else _q.setFromUnitVectors(X_AXIS, _v.normalize());
+    } else {
+      _q.identity();
+    }
+    covariance(sx, sy, sz, _q, _cov);
+    store.pos.push(px, py, pz);
+    store.cov.push(_cov[0], _cov[1], _cov[2], _cov[3], _cov[4], _cov[5]);
+    store.col.push(r, g, b, a);
+  }
+
+  // ===================================================================
+  // Lighting, baked.
+  //
+  // Low sun coming in over the far wall, so everything faces away from
+  // you and the foliage reads as a silhouette with its edges lit. The
+  // ambient is split: cool from the sky above, warm bounce off the
+  // flagstones below, which is most of what sells an interior.
+  // ===================================================================
+  const SUN = new THREE.Vector3(-0.62, 0.74, -0.26).normalize();
+  const SUN_COL = [1.00, 0.86, 0.62];
+  const SKY_COL = [0.42, 0.52, 0.60];
+  const GND_COL = [0.32, 0.27, 0.20];
+
+  const _n = new THREE.Vector3();
+  function shade(nx, ny, nz, r, g, b, ao, gain) {
+    _n.set(nx, ny, nz);
+    if (_n.lengthSq() > 1e-12) _n.normalize();
+    const key = Math.max(0, _n.dot(SUN));
+    const sky = 0.5 + 0.5 * _n.y;          // hemispheric
+    const gnd = 1 - sky;
+    const k = (gain === undefined ? 1 : gain) * (ao === undefined ? 1 : ao);
+    return [
+      r * (SUN_COL[0] * key * 1.35 + SKY_COL[0] * sky * 0.40 + GND_COL[0] * gnd * 0.30) * k,
+      g * (SUN_COL[1] * key * 1.35 + SKY_COL[1] * sky * 0.40 + GND_COL[1] * gnd * 0.30) * k,
+      b * (SUN_COL[2] * key * 1.35 + SKY_COL[2] * sky * 0.40 + GND_COL[2] * gnd * 0.30) * k
+    ];
+  }
+
+  // Deterministic noise so a reload gives the same glasshouse.
+  let _seed = 20260810;
+  function rnd() {
+    _seed = (_seed * 1664525 + 1013904223) & 0xffffffff;
+    return (_seed >>> 8) / 16777216;
+  }
+  function rr(a, b) { return a + (b - a) * rnd(); }
+  function pick(arr) { return arr[Math.floor(rnd() * arr.length)]; }
+
+  // ===================================================================
+  // The glasshouse. Vertical walls to 2.4m, then an elliptical vault
+  // peaking at 6.2m, running along Z. Bays every 1.5m.
+  // ===================================================================
+  const HALF_W = 5.6, WALL_H = 2.4, VAULT_H = 3.6, Z0 = -10, Z1 = 10;
+  const BAYS = [];
+  for (let z = Z0; z <= Z1 + 0.01; z += 1.55) BAYS.push(z);
+
+  function archPoint(theta, out) {
+    out.x = HALF_W * Math.cos(theta);
+    out.y = WALL_H + VAULT_H * Math.sin(theta);
+    return out;
+  }
+
+  // Panes are missing in patches; the same lookup drives both the gap in
+  // the glass and the shaft of light that falls through it.
+  const OPEN = [];
+  for (let i = 0; i < BAYS.length; i++) {
+    for (let s = 0; s < 10; s++) {
+      if (rnd() < 0.17) OPEN.push([i, s]);
+    }
+  }
+  const OPEN_SET = new Set(OPEN.map(function (o) { return o[0] * 100 + o[1]; }));
+  function isOpen(i, s) { return OPEN_SET.has(i * 100 + s); }
+
+  // Trace back up the sun direction and ask which pane the ray leaves
+  // through. A shaft only exists where that pane is missing — testing
+  // merely that the ray clears the roof lights the whole room evenly,
+  // which is haze, and haze is the opposite of a beam.
+  function litAt(x, y, z) {
+    const ax = SUN.x / HALF_W, ay = SUN.y / VAULT_H;
+    const bx = x / HALF_W, by = (y - WALL_H) / VAULT_H;
+    const A = ax * ax + ay * ay;
+    if (A < 1e-9) return false;
+    const Bq = 2 * (ax * bx + ay * by);
+    const C = bx * bx + by * by - 1;
+    const disc = Bq * Bq - 4 * A * C;
+    if (disc < 0) return false;
+    const t = (-Bq + Math.sqrt(disc)) / (2 * A);
+    if (t < 0) return false;
+    const X = x + SUN.x * t, Y = y + SUN.y * t, Z = z + SUN.z * t;
+    if (Y < WALL_H) return false;                  // leaves through a side wall
+    const th = Math.atan2((Y - WALL_H) / VAULT_H, X / HALF_W);
+    if (th < 0 || th > Math.PI) return false;
+    const s = Math.min(9, Math.floor(th / Math.PI * 10));
+    for (let k = 0; k < BAYS.length - 1; k++) {
+      if (Z >= BAYS[k] && Z < BAYS[k + 1]) return isOpen(k, s);
+    }
+    return false;
+  }
+
+  const _p = new THREE.Vector3(), _p2 = new THREE.Vector3(), _d = new THREE.Vector3();
+
+  function buildFrame() {
+    // Ribs: iron arches, plus the posts beneath them.
+    for (let i = 0; i < BAYS.length; i++) {
+      const z = BAYS[i];
+      const N = 130;
+      for (let j = 0; j <= N; j++) {
+        const th = (j / N) * Math.PI;
+        archPoint(th, _p);
+        archPoint(th + 0.01, _p2);
+        _d.subVectors(_p2, _p).normalize();
+        const rust = rr(0, 1) < 0.22;
+        const base = rust ? [0.32, 0.19, 0.12] : [0.13, 0.14, 0.13];
+        const c = shade(_p.x, _p.y * 0.2, 0, base[0], base[1], base[2], rr(0.7, 1), 1.1);
+        splat(B, _p.x + rr(-0.01, 0.01), _p.y + rr(-0.01, 0.01), z + rr(-0.02, 0.02),
+              0.055, 0.017, 0.017, _d, c[0], c[1], c[2], rr(0.8, 1));
+      }
+      for (const sx of [-1, 1]) {
+        for (let j = 0; j < 46; j++) {
+          const y = (j / 46) * WALL_H;
+          const c = shade(sx, 0.15, 0, 0.13, 0.14, 0.13, rr(0.5, 0.95), 1.0);
+          splat(B, sx * HALF_W + rr(-0.012, 0.012), y, z + rr(-0.02, 0.02),
+                0.05, 0.018, 0.018, { x: 0, y: 1, z: 0 }, c[0], c[1], c[2], rr(0.8, 1));
+        }
+      }
+    }
+
+    // Purlins: the long runs tying the bays together.
+    for (let s = 0; s <= 10; s++) {
+      const th = (s / 10) * Math.PI;
+      archPoint(th, _p);
+      for (let z = Z0; z <= Z1; z += 0.06) {
+        const c = shade(_p.x, 0.3, 0, 0.12, 0.13, 0.12, rr(0.6, 1), 1.0);
+        splat(B, _p.x, _p.y, z, 0.05, 0.013, 0.013, { x: 0, y: 0, z: 1 },
+              c[0], c[1], c[2], rr(0.7, 0.95));
+      }
+    }
+
+    // Glass. Sparse, wide, barely there — it only has to catch light and
+    // tell you there is a boundary.
+    for (let i = 0; i < BAYS.length - 1; i++) {
+      const z0 = BAYS[i], z1 = BAYS[i + 1];
+      for (let s = 0; s < 10; s++) {
+        if (isOpen(i, s)) continue;
+        const t0 = s / 10, t1 = (s + 1) / 10;
+        for (let k = 0; k < 26; k++) {
+          const th = (t0 + (t1 - t0) * rnd()) * Math.PI;
+          archPoint(th, _p);
+          const z = z0 + (z1 - z0) * rnd();
+          const grime = rr(0.5, 1);
+          splat(B, _p.x, _p.y, z, 0.11, 0.11, 0.02, null,
+                0.30 * grime, 0.38 * grime, 0.36 * grime, rr(0.012, 0.045));
+        }
+      }
+    }
+  }
+
+  // The far wall: brick, with tall arched openings the light pours through.
+  function buildBackWall() {
+    for (let i = 0; i < N(11000); i++) {
+      const x = rr(-HALF_W, HALF_W);
+      const y = rr(0, WALL_H + VAULT_H * 0.98);
+      const arch = HALF_W * Math.cos(Math.asin(Math.min(1, Math.max(0, (y - WALL_H) / VAULT_H))));
+      if (y > WALL_H && Math.abs(x) > arch) continue;
+
+      // Three arched windows punched through it.
+      let inWindow = false;
+      for (const cx of [-3.1, 0, 3.1]) {
+        const dx = (x - cx) / 1.05, dy = (y - 0.55) / 2.5;
+        if (y > 0.55 ? (dx * dx + dy * dy < 1) : Math.abs(dx) < 1) {
+          if (y > 0.35 && y < 3.4) inWindow = true;
+        }
+      }
+      if (inWindow) continue;
+
+      const brick = pick([[0.30, 0.22, 0.18], [0.26, 0.19, 0.16], [0.33, 0.26, 0.21]]);
+      const damp = y < 1.2 ? 0.55 + 0.45 * (y / 1.2) : 1;
+      const c = shade(0, 0.1, 1, brick[0], brick[1], brick[2], rr(0.35, 0.7) * damp, 0.85);
+      splat(B, x, y, Z0 - 0.05 + rr(-0.03, 0.03), 0.055, 0.055, 0.03, null,
+            c[0], c[1], c[2], rr(0.85, 1));
+    }
+  }
+
+  // ===================================================================
+  // Flagstones and the pool. Flat, wide gaussians lie down into a
+  // surface far more cheaply than they stack into a volume.
+  // ===================================================================
+  const POOL_R = 2.6, POOL_Z = -3.2, POOL_Y = -0.06;
+
+  function inPool(x, z) {
+    const dx = x, dz = z - POOL_Z;
+    return dx * dx + dz * dz < POOL_R * POOL_R;
+  }
+
+  function buildFloor() {
+    for (let i = 0; i < N(40000); i++) {
+      const x = rr(-HALF_W, HALF_W), z = rr(Z0, Z1);
+      if (inPool(x, z)) continue;
+
+      // Flagstone grid, with the joints picked out in moss.
+      const gx = Math.floor((x + 40) / 1.1), gz = Math.floor((z + 40) / 1.1);
+      const fx = (x + 40) / 1.1 - gx, fz = (z + 40) / 1.1 - gz;
+      const joint = Math.min(fx, 1 - fx, fz, 1 - fz) < 0.045;
+
+      const tone = 0.5 + 0.5 * Math.sin(gx * 12.9898 + gz * 78.233);
+      let col = [0.30 + tone * 0.10, 0.29 + tone * 0.09, 0.26 + tone * 0.08];
+      let ny = 1, ao = rr(0.55, 1);
+
+      if (joint) {
+        col = [0.12, 0.19, 0.09];
+        ao *= 0.5;
+      } else if (rnd() < 0.13) {
+        col = [0.16, 0.24, 0.11];        // moss creeping out of the joints
+        ao *= 0.75;
+      }
+      // Damp ring around the pool.
+      const dp = Math.sqrt(x * x + (z - POOL_Z) * (z - POOL_Z));
+      if (dp < POOL_R + 0.9) { col = [col[0] * 0.6, col[1] * 0.62, col[2] * 0.6]; }
+
+      const c = shade(rr(-0.15, 0.15), ny, rr(-0.15, 0.15), col[0], col[1], col[2], ao, 1.0);
+      splat(B, x, rr(-0.01, 0.01), z, rr(0.05, 0.085), 0.012, rr(0.05, 0.085), null,
+            c[0], c[1], c[2], rr(0.9, 1));
+    }
+
+    // The pool: dark, still, and holding an upside-down copy of the roof.
+    for (let i = 0; i < N(9000); i++) {
+      const a = rnd() * Math.PI * 2, r = POOL_R * Math.sqrt(rnd());
+      const x = Math.cos(a) * r, z = POOL_Z + Math.sin(a) * r;
+      const edge = r / POOL_R;
+      const c = shade(0, 1, 0, 0.05 + edge * 0.05, 0.10 + edge * 0.05, 0.10 + edge * 0.04,
+                      rr(0.5, 1), 0.8);
+      splat(B, x, POOL_Y + rr(-0.004, 0.004), z, rr(0.07, 0.13), 0.008, rr(0.07, 0.13), null,
+            c[0], c[1], c[2], rr(0.7, 0.95));
+    }
+    // Sky caught on the surface — the reflection is faked by putting the
+    // bright bits back on the water rather than tracing anything.
+    for (let i = 0; i < N(2400); i++) {
+      const a = rnd() * Math.PI * 2, r = POOL_R * Math.sqrt(rnd());
+      const x = Math.cos(a) * r, z = POOL_Z + Math.sin(a) * r;
+      const glint = rr(0.2, 1);
+      splat(G, x, POOL_Y + 0.006, z, rr(0.05, 0.16), 0.006, rr(0.05, 0.16), null,
+            0.26 * glint, 0.30 * glint, 0.28 * glint, rr(0.05, 0.22));
+    }
+  }
+
+  // ===================================================================
+  // Planting. A frond is a rachis with leaflets down both sides, each
+  // leaflet a short run of gaussians stretched along its own length —
+  // which is what gives the edge that soft, slightly translucent look.
+  // ===================================================================
+  const LEAF = [
+    [0.16, 0.30, 0.11], [0.20, 0.36, 0.13], [0.13, 0.25, 0.10],
+    [0.26, 0.38, 0.15], [0.17, 0.33, 0.16]
+  ];
+
+  function frond(bx, by, bz, dirX, dirZ, len, lift, sizeK, tint) {
+    const SEG = Math.floor(11 * sizeK) + 6;
+    const nrm = { x: 0, y: 0, z: 0 };
+    for (let i = 0; i <= SEG; i++) {
+      const t = i / SEG;
+      // Rachis arcs up then nods over.
+      const px = bx + dirX * len * t;
+      const pz = bz + dirZ * len * t;
+      const py = by + lift * Math.sin(t * 1.85) - 0.55 * len * t * t * t;
+
+      const c0 = shade(dirX, 0.35, dirZ, 0.13, 0.16, 0.08, rr(0.6, 1), 1.0);
+      splat(B, px, py, pz, 0.022 * sizeK, 0.009, 0.009,
+            { x: dirX, y: 0.2, z: dirZ }, c0[0], c0[1], c0[2], rr(0.85, 1));
+
+      if (t < 0.06) continue;
+      const taper = Math.sin(t * Math.PI) * (1.05 - t * 0.35);
+      const llen = 0.30 * len * taper * sizeK;
+      if (llen < 0.012) continue;
+
+      for (const side of [-1, 1]) {
+        // Leaflets sit perpendicular to the rachis, angled forward.
+        const lx = -dirZ * side * 0.94 + dirX * 0.34;
+        const lz = dirX * side * 0.94 + dirZ * 0.34;
+        const droop = -0.30 - rr(0, 0.3);
+        const LN = 3;
+        for (let k = 1; k <= LN; k++) {
+          const u = k / LN;
+          const ex = px + lx * llen * u;
+          const ez = pz + lz * llen * u;
+          const ey = py + droop * llen * u * u;
+          nrm.x = lx * 0.25; nrm.y = 0.9; nrm.z = lz * 0.25;
+
+          const base = tint || pick(LEAF);
+          // Backlit rim: leaflets facing away from you catch the sun through.
+          const through = Math.max(0, -(nrm.x * SUN.x + nrm.y * SUN.y + nrm.z * SUN.z));
+          const c = shade(nrm.x, nrm.y, nrm.z, base[0], base[1], base[2],
+                          rr(0.55, 1) * (1 - u * 0.25), 1.0);
+          const glow = through * 0.35;
+          splat(B, ex, ey, ez,
+                llen * 0.30, 0.006, llen * 0.13,
+                { x: lx, y: droop * 0.4, z: lz },
+                c[0] + glow * 0.30, c[1] + glow * 0.42, c[2] + glow * 0.16,
+                rr(0.8, 1));
+        }
+      }
+    }
+  }
+
+  function buildPlanting() {
+    // Beds down both flanks, thinning toward the middle of the floor.
+    for (let i = 0; i < N(80); i++) {
+      const side = rnd() < 0.5 ? -1 : 1;
+      const x = side * rr(2.9, HALF_W - 0.25);
+      const z = rr(Z0 + 0.4, Z1 - 0.4);
+      if (inPool(x, z)) continue;
+      const crown = Math.floor(rr(3, 6));
+      const sizeK = rr(0.7, 1.5);
+      for (let f = 0; f < crown; f++) {
+        const a = (f / crown) * Math.PI * 2 + rr(-0.3, 0.3);
+        frond(x + rr(-0.1, 0.1), rr(0.02, 0.1), z + rr(-0.1, 0.1),
+              Math.cos(a), Math.sin(a), rr(0.55, 1.15) * sizeK, rr(0.5, 0.95) * sizeK,
+              sizeK, null);
+      }
+    }
+
+    // A few volunteers that have seeded themselves into the cracks.
+    for (let i = 0; i < N(16); i++) {
+      const x = rr(-2.6, 2.6), z = rr(Z0 + 1, Z1 - 1);
+      if (inPool(x, z)) continue;
+      const crown = Math.floor(rr(3, 6));
+      for (let f = 0; f < crown; f++) {
+        const a = (f / crown) * Math.PI * 2 + rr(-0.4, 0.4);
+        frond(x, 0.02, z, Math.cos(a), Math.sin(a), rr(0.3, 0.6), rr(0.25, 0.5), 0.6, null);
+      }
+    }
+
+    // Vines off the purlins, hanging in catenaries.
+    for (let i = 0; i < N(70); i++) {
+      const th = rr(0.25, Math.PI - 0.25);
+      archPoint(th, _p);
+      const z = rr(Z0, Z1);
+      const drop = rr(0.8, 2.9);
+      const sway = rr(-0.35, 0.35);
+      const N = Math.floor(drop * 42);
+      for (let j = 0; j < N; j++) {
+        const t = j / N;
+        const y = _p.y - drop * t;
+        const x = _p.x + sway * t * t + rr(-0.012, 0.012);
+        const c = shade(0.2, 0.2, 0.2, 0.14, 0.17, 0.09, rr(0.4, 0.9), 1.0);
+        splat(B, x, y, z + rr(-0.02, 0.02), 0.014, 0.011, 0.011,
+              { x: sway * 0.4, y: -1, z: 0 }, c[0], c[1], c[2], rr(0.8, 1));
+        if (j % 3 === 0) {
+          const base = pick(LEAF);
+          const lx = rr(-1, 1), lz = rr(-1, 1);
+          const through = Math.max(0, -(0.9 * SUN.y));
+          const cc = shade(lx * 0.3, 0.85, lz * 0.3, base[0], base[1], base[2], rr(0.5, 1), 1.0);
+          splat(B, x + lx * 0.05, y + rr(-0.02, 0.02), z + lz * 0.05,
+                0.045, 0.006, 0.028, { x: lx, y: -0.2, z: lz },
+                cc[0] + through * 0.1, cc[1] + through * 0.14, cc[2] + through * 0.05,
+                rr(0.75, 1));
+        }
+      }
+    }
+  }
+
+  // Moss and lichen where the damp sits: wall feet, and the pool surround.
+  function buildMoss() {
+    for (let i = 0; i < N(18000); i++) {
+      let x, y, z, nx = 0, ny = 1, nz = 0;
+      const where = rnd();
+      if (where < 0.45) {
+        const side = rnd() < 0.5 ? -1 : 1;
+        x = side * (HALF_W - rr(0.0, 0.12));
+        y = Math.pow(rnd(), 2.2) * 1.5;
+        z = rr(Z0, Z1);
+        nx = -side; ny = 0.35;
+      } else if (where < 0.75) {
+        x = rr(-HALF_W, HALF_W);
+        y = Math.pow(rnd(), 2.4) * 1.3;
+        z = Z0 + rr(0, 0.1);
+        nz = 1; ny = 0.3;
+      } else {
+        const a = rnd() * Math.PI * 2, r = POOL_R + rr(0.02, 0.85);
+        x = Math.cos(a) * r; z = POOL_Z + Math.sin(a) * r;
+        y = rr(0, 0.03);
+        if (Math.abs(x) > HALF_W || z < Z0 || z > Z1) continue;
+      }
+      const lichen = rnd() < 0.2;
+      const base = lichen ? [0.34, 0.36, 0.24] : pick([[0.12, 0.22, 0.08], [0.16, 0.27, 0.10], [0.10, 0.18, 0.07]]);
+      const c = shade(nx, ny, nz, base[0], base[1], base[2], rr(0.35, 0.9), 1.0);
+      splat(B, x, y, z, rr(0.012, 0.03), rr(0.012, 0.03), rr(0.012, 0.03), null,
+            c[0], c[1], c[2], rr(0.7, 1));
+    }
+  }
+
+  // ===================================================================
+  // Air. Shafts through the missing panes, and the dust that makes them
+  // visible. These go in the additive pass — light adds, it doesn't
+  // occlude, and additive compositing needs no sorting.
+  // ===================================================================
+  const SHAFT_DIR = SUN.clone().negate();
+
+  // The sun is behind the far wall, so the wall is a silhouette and the
+  // openings are the brightest thing in the room. Without something
+  // actually emitting there they read as holes cut into nothing.
+  const WINDOWS = [-3.1, 0, 3.1];
+  function inWindow(x, y, cx) {
+    const dx = (x - cx) / 1.05, dy = (y - 0.55) / 2.5;
+    if (y < 0.35 || y > 3.4) return false;
+    return y > 0.55 ? (dx * dx + dy * dy < 1) : Math.abs(dx) < 1;
+  }
+
+  function buildDaylight() {
+    for (const cx of WINDOWS) {
+      for (let i = 0; i < N(3400); i++) {
+        const x = cx + rr(-1.15, 1.15), y = rr(0.3, 3.5);
+        if (!inWindow(x, y, cx)) continue;
+        // Blown out at the centre, cooling toward the stone edge.
+        const dx = (x - cx) / 1.05, dy = (y - 0.55) / 2.5;
+        const edge = Math.min(1, Math.sqrt(dx * dx + dy * dy));
+        const g = 1.15 - edge * 0.45;
+        splat(G, x, y, Z0 + 0.03, rr(0.05, 0.13), rr(0.05, 0.13), 0.02, null,
+              1.00 * g, 0.94 * g, 0.80 * g, rr(0.30, 0.62));
+      }
+      // Spill: light does not stop at the frame.
+      for (let i = 0; i < N(1100); i++) {
+        const x = cx + rr(-2.1, 2.1), y = rr(0.0, 4.4);
+        splat(G, x, y, Z0 + rr(0.04, 0.9), rr(0.22, 0.55), rr(0.22, 0.55), 0.08, null,
+              0.62, 0.54, 0.38, rr(0.012, 0.040));
+      }
+    }
+  }
+
+  function buildLight() {
+    // Roof openings glow too, and they are what the shafts hang from.
+    for (let k = 0; k < OPEN.length; k++) {
+      const [i, s] = OPEN[k];
+      if (i >= BAYS.length - 1) continue;
+      const z0 = BAYS[i], z1 = BAYS[i + 1];
+      const t0 = s / 10, t1 = (s + 1) / 10;
+      for (let n = 0; n < N(60); n++) {
+        const th = (t0 + (t1 - t0) * rnd()) * Math.PI;
+        archPoint(th, _p);
+        splat(G, _p.x, _p.y, z0 + (z1 - z0) * rnd(), rr(0.025, 0.065), rr(0.025, 0.065), 0.02, null,
+              1.0, 0.92, 0.74, rr(0.05, 0.15));
+      }
+    }
+
+    for (let k = 0; k < OPEN.length; k++) {
+      const [i, s] = OPEN[k];
+      if (i >= BAYS.length - 1) continue;
+      const z0 = BAYS[i], z1 = BAYS[i + 1];
+      const t0 = s / 10, t1 = (s + 1) / 10;
+
+      for (let n = 0; n < N(300); n++) {
+        const th = (t0 + (t1 - t0) * rnd()) * Math.PI;
+        archPoint(th, _p);
+        const zs = z0 + (z1 - z0) * rnd();
+        // March down the shaft until it meets the floor.
+        const span = rr(0.15, 1.0);
+        const maxT = (_p.y - 0) / Math.max(0.15, -SHAFT_DIR.y);
+        const t = maxT * span;
+        const x = _p.x + SHAFT_DIR.x * t;
+        const y = _p.y + SHAFT_DIR.y * t;
+        const z = zs + SHAFT_DIR.z * t;
+        if (Math.abs(x) > HALF_W + 1 || y < -0.1) continue;
+        const fade = 1 - span * 0.55;
+        splat(G, x, y, z, rr(0.12, 0.32), rr(0.030, 0.070), rr(0.030, 0.070), SHAFT_DIR,
+              0.62 * fade, 0.50 * fade, 0.32 * fade, rr(0.007, 0.020));
+      }
+    }
+
+    // Dust. Bright inside a shaft, all but invisible outside one —
+    // which is the whole reason a shaft is visible at all.
+    for (let i = 0; i < N(16000); i++) {
+      const x = rr(-HALF_W, HALF_W), y = rr(0.05, WALL_H + VAULT_H), z = rr(Z0, Z1);
+      const lit = litAt(x, y, z);
+      const b = lit ? rr(0.6, 1.15) : rr(0.03, 0.12);
+      splat(G, x, y, z, rr(0.004, 0.012), rr(0.004, 0.012), rr(0.004, 0.012), null,
+            0.9 * b, 0.82 * b, 0.62 * b, lit ? rr(0.30, 0.75) : rr(0.010, 0.035));
+    }
+  }
+
+  // ===================================================================
+  // Freeze the arrays into textures and build the draw calls.
+  // ===================================================================
+  function makeTex(data, w, h, fmt, type) {
+    const t = new THREE.DataTexture(data, w, h, fmt, type);
+    t.magFilter = THREE.NearestFilter;
+    t.minFilter = THREE.NearestFilter;
+    t.generateMipmaps = false;
+    t.needsUpdate = true;
+    return t;
+  }
+
+  const VERT = [
+    "precision highp float;",
+    "attribute vec2 corner;",
+    "attribute float splatId;",
+    "uniform mat4 modelViewMatrix;",
+    "uniform mat4 projectionMatrix;",
+    "uniform sampler2D posTex;",
+    "uniform sampler2D covATex;",
+    "uniform sampler2D covBTex;",
+    "uniform sampler2D colTex;",
+    "uniform vec2 texSize;",
+    "uniform vec2 viewport;",
+    "uniform float sigma;",
+    "varying vec4 vColor;",
+    "varying vec2 vGauss;",
+
+    "vec2 uvOf(float id) {",
+    "  float x = mod(id, texSize.x);",
+    "  float y = floor(id / texSize.x);",
+    "  return (vec2(x, y) + 0.5) / texSize;",
+    "}",
+
+    "void main() {",
+    "  vec2 uv = uvOf(splatId);",
+    "  vec4 P = texture2D(posTex, uv);",
+    "  vec4 A = texture2D(covATex, uv);",
+    "  vec4 Bc = texture2D(covBTex, uv);",
+    "  vColor = texture2D(colTex, uv);",
+
+    "  vec4 view = modelViewMatrix * vec4(P.xyz, 1.0);",
+    "  if (view.z > -0.06) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }",
+
+    // Sigma in world space, rotated into view space. GLSL ES 1.00 has no
+    // transpose(), and the 2x3 jacobian has no type, so both are written
+    // out longhand — Sv stays symmetric, so mat3 * vec3 is unambiguous.
+    "  mat3 S = mat3(A.x, A.y, A.z,",
+    "                A.y, A.w, Bc.x,",
+    "                A.z, Bc.x, Bc.y);",
+    "  mat3 W = mat3(modelViewMatrix);",
+    "  mat3 Wt = mat3(W[0][0], W[1][0], W[2][0],",
+    "                 W[0][1], W[1][1], W[2][1],",
+    "                 W[0][2], W[1][2], W[2][2]);",
+    "  mat3 Sv = W * S * Wt;",
+
+    // Jacobian of the projection, expressed straight into NDC so this
+    // stays correct per-eye without ever being told the eye's viewport.
+    "  float p00 = projectionMatrix[0][0];",
+    "  float p11 = projectionMatrix[1][1];",
+
+    // The jacobian is only a local linearisation of the projection. Off
+    // to the side it diverges hard: the view.y/view.z^2 term blows up for
+    // anything close and far off-axis, and a 7cm flagstone underfoot
+    // projects wider than the screen. Clamping the point the jacobian is
+    // taken at to just outside the frustum bounds it without visibly
+    // moving anything that was on screen anyway.
+    "  float limx = 1.3 / p00;",
+    "  float limy = 1.3 / p11;",
+    "  float cx = clamp(view.x / view.z, -limx, limx) * view.z;",
+    "  float cy = clamp(view.y / view.z, -limy, limy) * view.z;",
+
+    "  float iz = 1.0 / view.z;",
+    "  float iz2 = iz * iz;",
+    "  vec3 j0 = vec3(p00 * iz, 0.0, -p00 * cx * iz2);",
+    "  vec3 j1 = vec3(0.0, p11 * iz, -p11 * cy * iz2);",
+    "  vec3 Sj0 = Sv * j0;",
+    "  vec3 Sj1 = Sv * j1;",
+
+    // Keep sub-pixel splats from vanishing entirely.
+    "  float eps = pow(1.5 / max(viewport.x, 1.0), 2.0);",
+    "  float a = dot(j0, Sj0) + eps;",
+    "  float b = dot(j0, Sj1);",
+    "  float c = dot(j1, Sj1) + eps;",
+
+    "  float mid = 0.5 * (a + c);",
+    "  float det = a * c - b * b;",
+    "  float rad = sqrt(max(mid * mid - det, 0.0));",
+    "  float l1 = mid + rad;",
+    "  float l2 = max(mid - rad, 0.0);",
+    "  if (l1 < 1e-14) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }",
+
+    "  vec2 e1;",
+    "  if (abs(b) < 1e-14) { e1 = (a >= c) ? vec2(1.0, 0.0) : vec2(0.0, 1.0); }",
+    "  else { e1 = normalize(vec2(b, l1 - a)); }",
+    "  vec2 e2 = vec2(-e1.y, e1.x);",
+
+    "  vec2 offset = corner.x * sqrt(l1) * sigma * e1",
+    "              + corner.y * sqrt(l2) * sigma * e2;",
+
+    "  vec4 clip = projectionMatrix * view;",
+    "  clip.xy += offset * clip.w;",
+    "  gl_Position = clip;",
+    "  vGauss = corner * sigma;",
+    "}"
+  ].join("\n");
+
+  const FRAG = [
+    "precision highp float;",
+    "uniform float sigma;",
+    "varying vec4 vColor;",
+    "varying vec2 vGauss;",
+    "void main() {",
+    "  float d2 = dot(vGauss, vGauss);",
+    "  if (d2 > sigma * sigma) discard;",
+    "  float alpha = vColor.a * exp(-0.5 * d2);",
+    "  if (alpha < 0.0035) discard;",
+    "  gl_FragColor = vec4(vColor.rgb, alpha);",
+    "}"
+  ].join("\n");
+
+  function buildCloud(store, additive) {
+    const n = store.col.length / 4;
+    const w = 1024, h = Math.ceil(n / 1024);
+    const cap = w * h;
+
+    const pos = new Float32Array(cap * 4);
+    const covA = new Float32Array(cap * 4);
+    const covB = new Float32Array(cap * 4);
+    const col = new Float32Array(cap * 4);
+
+    for (let i = 0; i < n; i++) {
+      pos[i*4] = store.pos[i*3]; pos[i*4+1] = store.pos[i*3+1]; pos[i*4+2] = store.pos[i*3+2];
+      covA[i*4]   = store.cov[i*6];
+      covA[i*4+1] = store.cov[i*6+1];
+      covA[i*4+2] = store.cov[i*6+2];
+      covA[i*4+3] = store.cov[i*6+3];
+      covB[i*4]   = store.cov[i*6+4];
+      covB[i*4+1] = store.cov[i*6+5];
+      col[i*4] = store.col[i*4]; col[i*4+1] = store.col[i*4+1];
+      col[i*4+2] = store.col[i*4+2];
+      col[i*4+3] = store.col[i*4+3] * (additive ? GLOW_GAIN : 1);
+    }
+
+    const geo = new THREE.InstancedBufferGeometry();
+    geo.setAttribute("corner", new THREE.BufferAttribute(new Float32Array([
+      -1, -1, 1, -1, 1, 1, -1, 1
+    ]), 2));
+    geo.setIndex(new THREE.BufferAttribute(new Uint16Array([0, 1, 2, 0, 2, 3]), 1));
+    const ids = new Float32Array(n);
+    for (let i = 0; i < n; i++) ids[i] = i;
+    const idAttr = new THREE.InstancedBufferAttribute(ids, 1);
+    idAttr.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute("splatId", idAttr);
+    geo.instanceCount = n;
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 3, 0), 60);
+
+    const mat = new THREE.RawShaderMaterial({
+      uniforms: {
+        posTex:  { value: makeTex(pos,  w, h, THREE.RGBAFormat, THREE.FloatType) },
+        covATex: { value: makeTex(covA, w, h, THREE.RGBAFormat, THREE.FloatType) },
+        covBTex: { value: makeTex(covB, w, h, THREE.RGBAFormat, THREE.FloatType) },
+        colTex:  { value: makeTex(col,  w, h, THREE.RGBAFormat, THREE.FloatType) },
+        texSize: { value: new THREE.Vector2(w, h) },
+        viewport: { value: new THREE.Vector2(1920, 1080) },
+        sigma: { value: 2.1 }
+      },
+      vertexShader: VERT,
+      fragmentShader: FRAG,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending
+    });
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = additive ? 2 : 1;
+    scene.add(mesh);
+    return { mesh: mesh, mat: mat, ids: ids, idAttr: idAttr, n: n, pos: pos };
+  }
+
+  // --- Depth sort ----------------------------------------------------
+  // Counting sort on quantised distance. Only translation can reorder
+  // splats, so looking around costs nothing at all.
+  const BUCKETS = 65536;
+  const counts = new Uint32Array(BUCKETS);
+  let scratch = null;
+
+  function sortCloud(cloud, cx, cy, cz) {
+    const n = cloud.n, pos = cloud.pos, ids = cloud.ids;
+    if (!scratch || scratch.length < n) scratch = new Float32Array(n);
+
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const dx = pos[i*4] - cx, dy = pos[i*4+1] - cy, dz = pos[i*4+2] - cz;
+      const d = dx*dx + dy*dy + dz*dz;
+      scratch[i] = d;
+      if (d < lo) lo = d;
+      if (d > hi) hi = d;
+    }
+    const span = hi - lo;
+    if (!(span > 0)) return;
+    const k = (BUCKETS - 1) / span;
+
+    counts.fill(0);
+    for (let i = 0; i < n; i++) counts[((scratch[i] - lo) * k) | 0]++;
+    // Prefix sum from the far end: we want back to front.
+    let sum = 0;
+    for (let b = BUCKETS - 1; b >= 0; b--) { const c = counts[b]; counts[b] = sum; sum += c; }
+    for (let i = 0; i < n; i++) ids[counts[((scratch[i] - lo) * k) | 0]++] = i;
+    cloud.idAttr.needsUpdate = true;
+  }
+
+  // ===================================================================
+  // Grow it.
+  // ===================================================================
+  const t0 = performance.now();
+  const census = {};
+  const ONLY = params.get("only");          // ?only=floor to isolate a layer
+  function step(name, fn) {
+    if (ONLY && ONLY !== name) { census[name] = 0; return; }
+    const a = B.col.length / 4, g = G.col.length / 4;
+    fn();
+    census[name] = (B.col.length / 4 - a) + (G.col.length / 4 - g);
+  }
+  step("frame", buildFrame);
+  step("backWall", buildBackWall);
+  step("floor", buildFloor);
+  step("planting", buildPlanting);
+  step("moss", buildMoss);
+  step("daylight", buildDaylight);
+  step("light", buildLight);
+  census.total = B.col.length / 4 + G.col.length / 4;
+  console.log("[glasshouse] census", JSON.stringify(census));
+
+  // Trim to budget if the generator overshot, keeping a fair sample.
+  function trim(store, limit) {
+    const n = store.col.length / 4;
+    if (n <= limit) return;
+    const keep = limit / n;
+    const p = [], c = [], k = [];
+    for (let i = 0; i < n; i++) {
+      if (rnd() > keep) continue;
+      p.push(store.pos[i*3], store.pos[i*3+1], store.pos[i*3+2]);
+      for (let j = 0; j < 6; j++) c.push(store.cov[i*6+j]);
+      k.push(store.col[i*4], store.col[i*4+1], store.col[i*4+2], store.col[i*4+3]);
+    }
+    store.pos = p; store.cov = c; store.col = k;
+  }
+  trim(B, BUDGET);
+  trim(G, Math.floor(BUDGET * 0.16));
+
+  const CLOUD = buildCloud(B, false);
+  const GLOW = buildCloud(G, true);
+  const SPLAT_COUNT = CLOUD.n + GLOW.n;
+  const BUILD_MS = Math.round(performance.now() - t0);
+
+  // ===================================================================
+  // Movement — Drift's rig, at room scale.
+  // ===================================================================
+  const UP = new THREE.Vector3(0, 1, 0);
+  const _fwd = new THREE.Vector3();
+  const _right = new THREE.Vector3();
+  const _head = new THREE.Vector3();
+  const _hq = new THREE.Quaternion();
+
+  function headPosition(out) {
+    if (renderer.xr.isPresenting) {
+      try {
+        out.setFromMatrixPosition(renderer.xr.getCamera(camera).matrixWorld);
+        return out;
+      } catch (e) { /* fall through */ }
+    }
+    camera.updateWorldMatrix(true, false);
+    out.setFromMatrixPosition(camera.matrixWorld);
+    return out;
+  }
+
+  function headForward(out) {
+    if (renderer.xr.isPresenting) {
+      try {
+        _hq.setFromRotationMatrix(renderer.xr.getCamera(camera).matrixWorld);
+        out.set(0, 0, -1).applyQuaternion(_hq);
+        return out;
+      } catch (e) { /* fall through */ }
+    }
+    camera.getWorldDirection(out);
+    return out;
+  }
+
+  function glide(strafe, forward, dist) {
+    headForward(_fwd);
+    _fwd.y = 0;
+    if (_fwd.lengthSq() < 1e-6) return;
+    _fwd.normalize();
+    _right.crossVectors(_fwd, UP).normalize();
+    rig.position.addScaledVector(_fwd, -forward * dist);
+    rig.position.addScaledVector(_right, strafe * dist);
+  }
+
+  function rotateRig(angle) {
+    headPosition(_head);
+    rig.position.sub(_head);
+    rig.position.applyAxisAngle(UP, angle);
+    rig.position.add(_head);
+    rig.rotation.y += angle;
+  }
+
+  const REACH = 4.5;
+  const beamGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1)
+  ]);
+  const beamMat = new THREE.LineBasicMaterial({
+    color: 0xe8a05c, transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending,
+    depthTest: false
+  });
+
+  const marker = new THREE.Group();
+  marker.add(
+    new THREE.Mesh(
+      new THREE.RingGeometry(0.13, 0.17, 32),
+      new THREE.MeshBasicMaterial({ color: 0xe8a05c, side: THREE.DoubleSide, transparent: true,
+        opacity: 0.75, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false })
+    )
+  );
+  marker.visible = false;
+  marker.renderOrder = 3;
+  scene.add(marker);
+
+  let aiming = null;
+  const _cpos = new THREE.Vector3();
+  const _cdir = new THREE.Vector3();
+
+  for (let i = 0; i < 2; i++) {
+    const ctrl = renderer.xr.getController(i);
+    const beam = new THREE.Line(beamGeo, beamMat);
+    beam.scale.z = REACH;
+    beam.visible = false;
+    beam.renderOrder = 3;
+    ctrl.add(beam);
+
+    ctrl.addEventListener("selectstart", function () {
+      aiming = ctrl; beam.visible = true; marker.visible = true;
+    });
+    ctrl.addEventListener("selectend", function () {
+      beam.visible = false; marker.visible = false;
+      if (aiming === ctrl) {
+        headPosition(_head);
+        rig.position.add(marker.position.clone().sub(_head));
+        rig.position.y = 0;                       // stay on the flagstones
+        aiming = null;
+      }
+    });
+    rig.add(ctrl);
+  }
+
+  function updateAim() {
+    if (!aiming) return;
+    aiming.getWorldPosition(_cpos);
+    aiming.getWorldDirection(_cdir);
+    // Land the marker on the floor rather than out in the air.
+    const t = _cdir.y < -0.05 ? (_cpos.y - 0.02) / -_cdir.y : REACH;
+    const d = Math.min(Math.max(t, 0.4), 9);
+    marker.position.copy(_cpos).addScaledVector(_cdir, d);
+    marker.position.y = 0.03;
+    marker.rotation.x = -Math.PI / 2;
+  }
+
+  function stick(gp) {
+    const a = gp.axes;
+    let x = 0, y = 0;
+    if (a.length >= 4) { x = a[2]; y = a[3]; }
+    if (Math.abs(x) < 0.1 && Math.abs(y) < 0.1 && a.length >= 2) { x = a[0]; y = a[1]; }
+    return [x, y];
+  }
+
+  let turnLatch = false;
+  const SNAP = Math.PI / 6;
+  const SPEED = 1.9;
+
+  function vrInput(dt) {
+    const session = renderer.xr.getSession();
+    if (!session) return;
+    let mx = 0, mz = 0, lift = 0, turn = 0;
+    for (const src of session.inputSources) {
+      if (!src.gamepad || !src.gamepad.axes) continue;
+      const s = stick(src.gamepad);
+      if (src.handedness === "right") {
+        turn = Math.abs(s[0]) > 0.7 ? Math.sign(s[0]) : 0;
+        if (Math.abs(s[1]) > 0.15) lift = -s[1];
+      } else {
+        if (Math.abs(s[0]) > 0.15) mx = s[0];
+        if (Math.abs(s[1]) > 0.15) mz = s[1];
+      }
+    }
+    if (turn !== 0 && !turnLatch) { rotateRig(-turn * SNAP); turnLatch = true; }
+    if (turn === 0) turnLatch = false;
+    if (mx || mz) glide(mx, mz, SPEED * dt);
+    if (lift) rig.position.y = Math.max(-0.4, Math.min(4, rig.position.y + lift * SPEED * dt));
+  }
+
+  const keys = Object.create(null);
+  addEventListener("keydown", e => { keys[e.code] = true; });
+  addEventListener("keyup", e => { keys[e.code] = false; });
+
+  let yaw = 0, pitch = 0, dragging = false, lx = 0, ly = 0;
+  const cv = renderer.domElement;
+  cv.addEventListener("pointerdown", e => { dragging = true; lx = e.clientX; ly = e.clientY; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener("pointerup", () => { dragging = false; });
+  cv.addEventListener("pointermove", e => {
+    if (!dragging) return;
+    yaw -= (e.clientX - lx) * 0.0032;
+    pitch -= (e.clientY - ly) * 0.0032;
+    pitch = Math.max(-1.35, Math.min(1.35, pitch));
+    lx = e.clientX; ly = e.clientY;
+  });
+
+  function desktopInput(dt) {
+    camera.rotation.set(pitch, yaw, 0, "YXZ");
+    const speed = (keys.ShiftLeft || keys.ShiftRight ? 5.0 : 1.7) * dt;
+    let f = 0, s = 0;
+    if (keys.KeyW || keys.ArrowUp) f -= 1;
+    if (keys.KeyS || keys.ArrowDown) f += 1;
+    if (keys.KeyA || keys.ArrowLeft) s -= 1;
+    if (keys.KeyD || keys.ArrowRight) s += 1;
+    if (f || s) glide(s, f, speed);
+    if (keys.KeyE) rig.position.y += speed;
+    if (keys.KeyQ) rig.position.y -= speed;
+    rig.position.y = Math.max(-0.4, Math.min(4, rig.position.y));
+  }
+
+  // ===================================================================
+  // Loop
+  // ===================================================================
+  const _last = new THREE.Vector3(1e9, 1e9, 1e9);
+  const _vp = new THREE.Vector2();
+  const clock = new THREE.Clock();
+
+  renderer.setAnimationLoop(function () {
+    const dt = Math.min(clock.getDelta(), 0.1);
+
+    if (renderer.xr.isPresenting) { vrInput(dt); updateAim(); }
+    else desktopInput(dt);
+
+    renderer.getDrawingBufferSize(_vp);
+    CLOUD.mat.uniforms.viewport.value.copy(_vp);
+    GLOW.mat.uniforms.viewport.value.copy(_vp);
+
+    headPosition(_head);
+    if (_head.distanceToSquared(_last) > 0.0225) {   // 15cm
+      sortCloud(CLOUD, _head.x, _head.y, _head.z);
+      _last.copy(_head);
+    }
+
+    renderer.render(scene, camera);
+  });
+
+  addEventListener("resize", function () {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // First sort before anyone sees it.
+  headPosition(_head);
+  sortCloud(CLOUD, _head.x, _head.y, _head.z);
+
+  const boot = document.getElementById("boot");
+  boot.textContent = SPLAT_COUNT.toLocaleString() + " splats · " + BUILD_MS + "ms";
+  setTimeout(function () { boot.classList.add("gone"); }, 550);
+
+  // ===================================================================
+  // Enter VR
+  // ===================================================================
+  const btn = document.getElementById("enter");
+  if (!navigator.xr) {
+    btn.textContent = "no webxr in this browser";
+  } else {
+    navigator.xr.isSessionSupported("immersive-vr").then(function (ok) {
+      if (!ok) { btn.textContent = "no headset detected"; return; }
+      btn.disabled = false;
+      btn.textContent = "enter vr";
+    }).catch(function () { btn.textContent = "webxr blocked here"; });
+  }
+
+  btn.addEventListener("click", function () {
+    if (renderer.xr.isPresenting) { renderer.xr.getSession().end(); return; }
+    navigator.xr.requestSession("immersive-vr", {
+      optionalFeatures: ["local-floor", "bounded-floor"]
+    }).then(function (session) {
+      btn.textContent = "exit vr";
+      session.addEventListener("end", function () { btn.textContent = "enter vr"; });
+      renderer.xr.setSession(session);
+    }).catch(function (err) {
+      btn.textContent = "couldn't start: " + err.name;
+    });
+  });
+})();
+</script>
+</body>
+</html>
