@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Drift</title>
+<style>
+  :root { --ink: #05060a; --mist: #8fa3c4; --ember: #e8a05c; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: var(--ink); }
+  canvas { display: block; }
+
+  #hud {
+    position: fixed; left: 0; right: 0; bottom: 0;
+    padding: 20px 22px 24px;
+    font: 400 12px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    letter-spacing: 0.06em; color: var(--mist);
+    display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 20px; pointer-events: none; text-transform: lowercase;
+  }
+  #keys { opacity: 0.55; max-width: 50ch; }
+  #keys b { color: #cfd9ea; font-weight: 500; }
+
+  #enter {
+    pointer-events: auto; font: inherit; letter-spacing: 0.14em;
+    text-transform: uppercase; color: var(--ink); background: var(--ember);
+    border: 0; border-radius: 2px; padding: 13px 26px; cursor: pointer;
+    white-space: nowrap; transition: background 160ms ease, transform 160ms ease;
+  }
+  #enter:hover { background: #f5b673; }
+  #enter:active { transform: translateY(1px); }
+  #enter:focus-visible { outline: 2px solid #cfd9ea; outline-offset: 3px; }
+  #enter[disabled] {
+    background: transparent; color: var(--mist);
+    border: 1px solid rgba(143,163,196,0.3); cursor: default; opacity: 0.7;
+  }
+  @media (max-width: 640px) {
+    #hud { flex-direction: column; align-items: stretch; }
+    #enter { width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) { #enter { transition: none; } }
+</style>
+</head>
+<body>
+
+<div id="hud">
+  <div id="keys">
+    <b>wasd</b> move &nbsp; <b>q/e</b> down/up &nbsp; <b>drag</b> look &nbsp; <b>shift</b> faster<br>
+    headset: <b>trigger</b> aim + release to jump &nbsp; <b>left stick</b> glide &nbsp; <b>right stick</b> turn / rise
+  </div>
+  <button id="enter" disabled>checking headset</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x05060a, 1);
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType("local-floor");
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.fog = new THREE.FogExp2(0x05060a, 0.0075);
+
+  const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 900);
+  camera.position.set(0, 1.6, 0);
+
+  const rig = new THREE.Group();
+  rig.add(camera);
+  scene.add(rig);
+
+  // =================================================================
+  // Particle layers
+  // =================================================================
+  function dotTexture() {
+    const size = 128;
+    const c = document.createElement("canvas");
+    c.width = c.height = size;
+    const ctx = c.getContext("2d");
+    const g = ctx.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+    g.addColorStop(0.0, "rgba(255,255,255,1)");
+    g.addColorStop(0.2, "rgba(255,255,255,0.85)");
+    g.addColorStop(0.5, "rgba(255,255,255,0.25)");
+    g.addColorStop(1.0, "rgba(255,255,255,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+    const t = new THREE.CanvasTexture(c);
+    t.needsUpdate = true;
+    return t;
+  }
+  const SPRITE = dotTexture();
+
+  function makeLayer(count, size, opacity, fill) {
+    const pos = new Float32Array(count * 3);
+    const col = new Float32Array(count * 3);
+    const seed = new Float32Array(count);
+    const c = new THREE.Color();
+    for (let i = 0; i < count; i++) {
+      fill(i, pos, col, c, i * 3);
+      seed[i] = Math.random() * Math.PI * 2;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+    const mat = new THREE.PointsMaterial({
+      size: size, map: SPRITE, vertexColors: true, transparent: true,
+      opacity: opacity, blending: THREE.AdditiveBlending, depthWrite: false,
+      sizeAttenuation: true, fog: true
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    pts.userData.seed = seed;
+    pts.userData.home = pos.slice(0);
+    scene.add(pts);
+    return pts;
+  }
+
+  const FAR = makeLayer(9000, 0.9, 0.55, function (i, pos, col, c, o) {
+    const r = 160 + Math.random() * 320;
+    const th = Math.random() * Math.PI * 2;
+    const ph = Math.acos(2 * Math.random() - 1);
+    pos[o] = r * Math.sin(ph) * Math.cos(th);
+    pos[o+1] = r * Math.cos(ph) * 0.5;
+    pos[o+2] = r * Math.sin(ph) * Math.sin(th);
+    c.setHSL(0.60 + Math.random() * 0.06, 0.45, 0.42 + Math.random() * 0.25);
+    col[o] = c.r; col[o+1] = c.g; col[o+2] = c.b;
+  });
+
+  const STRANDS = 26, PER_STRAND = 420;
+  const MID = makeLayer(STRANDS * PER_STRAND, 0.55, 0.8, function (i, pos, col, c, o) {
+    const s = Math.floor(i / PER_STRAND);
+    const t = (i % PER_STRAND) / PER_STRAND;
+    const a = (s / STRANDS) * Math.PI * 2;
+    const radius = 26 + (s % 5) * 17;
+    const rise = (s % 7) - 3;
+    const drift = Math.sin(t * Math.PI * 3 + s) * 9;
+    pos[o] = Math.cos(a + t * 2.6) * (radius + drift);
+    pos[o+1] = rise * 5 + Math.sin(t * Math.PI * 4 + s * 0.7) * 6;
+    pos[o+2] = Math.sin(a + t * 2.6) * (radius + drift);
+    pos[o] += (Math.random() - 0.5) * 3.4;
+    pos[o+1] += (Math.random() - 0.5) * 3.4;
+    pos[o+2] += (Math.random() - 0.5) * 3.4;
+    c.setHSL(0.50 + (s / STRANDS) * 0.12, 0.62, 0.5 + Math.random() * 0.2);
+    col[o] = c.r; col[o+1] = c.g; col[o+2] = c.b;
+  });
+
+  // Denser and closer than before: without nearby reference points,
+  // real movement reads as standing still.
+  const NEAR = makeLayer(2600, 0.30, 0.95, function (i, pos, col, c, o) {
+    pos[o] = (Math.random() - 0.5) * 60;
+    pos[o+1] = (Math.random() - 0.5) * 40 + 2;
+    pos[o+2] = (Math.random() - 0.5) * 60;
+    c.setHSL(0.07 + Math.random() * 0.05, 0.7, 0.55 + Math.random() * 0.2);
+    col[o] = c.r; col[o+1] = c.g; col[o+2] = c.b;
+  });
+
+  // =================================================================
+  // Movement helpers
+  // =================================================================
+  const UP = new THREE.Vector3(0, 1, 0);
+  const _fwd = new THREE.Vector3();
+  const _right = new THREE.Vector3();
+  const _head = new THREE.Vector3();
+  const _quat = new THREE.Quaternion();
+
+  // In XR the headset drives an internal camera; reading position off the
+  // matrix avoids three.js recomputing it from stale local transforms.
+  function headPosition(out) {
+    if (renderer.xr.isPresenting) {
+      try {
+        out.setFromMatrixPosition(renderer.xr.getCamera(camera).matrixWorld);
+        return out;
+      } catch (e) { /* fall through */ }
+    }
+    camera.updateWorldMatrix(true, false);
+    out.setFromMatrixPosition(camera.matrixWorld);
+    return out;
+  }
+
+  function headForward(out) {
+    if (renderer.xr.isPresenting) {
+      try {
+        _quat.setFromRotationMatrix(renderer.xr.getCamera(camera).matrixWorld);
+        out.set(0, 0, -1).applyQuaternion(_quat);
+        return out;
+      } catch (e) { /* fall through */ }
+    }
+    camera.getWorldDirection(out);
+    return out;
+  }
+
+  function glide(strafe, forward, dist) {
+    headForward(_fwd);
+    _fwd.y = 0;
+    if (_fwd.lengthSq() < 1e-6) return;
+    _fwd.normalize();
+    _right.crossVectors(_fwd, UP).normalize();
+    rig.position.addScaledVector(_fwd, -forward * dist);
+    rig.position.addScaledVector(_right, strafe * dist);
+  }
+
+  function rotateRig(angle) {
+    headPosition(_head);
+    rig.position.sub(_head);
+    rig.position.applyAxisAngle(UP, angle);
+    rig.position.add(_head);
+    rig.rotation.y += angle;
+  }
+
+  // =================================================================
+  // Teleport — point anywhere, release, arrive. Works in full 3D, so
+  // aiming up carries you up. No thumbstick involved.
+  // =================================================================
+  const REACH = 14;
+
+  const beamGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1)
+  ]);
+  const beamMat = new THREE.LineBasicMaterial({
+    color: 0xe8a05c, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending
+  });
+
+  const marker = new THREE.Group();
+  const core = new THREE.Mesh(
+    new THREE.SphereGeometry(0.16, 16, 12),
+    new THREE.MeshBasicMaterial({ color: 0xffd9a8, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false })
+  );
+  const halo = new THREE.Mesh(
+    new THREE.RingGeometry(0.34, 0.42, 32),
+    new THREE.MeshBasicMaterial({ color: 0xe8a05c, side: THREE.DoubleSide, transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false })
+  );
+  marker.add(core, halo);
+  marker.visible = false;
+  scene.add(marker);
+
+  const controllers = [];
+  let aiming = null;
+  const _cpos = new THREE.Vector3();
+  const _cdir = new THREE.Vector3();
+
+  for (let i = 0; i < 2; i++) {
+    const ctrl = renderer.xr.getController(i);
+    const beam = new THREE.Line(beamGeo, beamMat);
+    beam.scale.z = REACH;
+    beam.visible = false;
+    ctrl.add(beam);
+    ctrl.userData.beam = beam;
+
+    ctrl.addEventListener("selectstart", function () {
+      aiming = ctrl;
+      beam.visible = true;
+      marker.visible = true;
+    });
+    ctrl.addEventListener("selectend", function () {
+      beam.visible = false;
+      marker.visible = false;
+      if (aiming === ctrl) {
+        headPosition(_head);
+        rig.position.add(marker.position.clone().sub(_head));
+        aiming = null;
+      }
+    });
+    ctrl.addEventListener("connected", function (e) {
+      if (e.data && e.data.handedness) ctrl.userData.hand = e.data.handedness;
+    });
+
+    rig.add(ctrl);
+    controllers.push(ctrl);
+  }
+
+  function updateAim() {
+    if (!aiming) return;
+    aiming.getWorldPosition(_cpos);
+    aiming.getWorldDirection(_cdir);      // controller -Z, reliably decomposed
+    marker.position.copy(_cpos).addScaledVector(_cdir, -REACH);
+    headPosition(_head);
+    marker.lookAt(_head);
+  }
+
+  // =================================================================
+  // Thumbsticks — layout differs across runtimes, so try the standard
+  // pair and fall back to the alternate rather than assuming.
+  // =================================================================
+  function stick(gp) {
+    const a = gp.axes;
+    let x = 0, y = 0;
+    if (a.length >= 4) { x = a[2]; y = a[3]; }
+    if (Math.abs(x) < 0.1 && Math.abs(y) < 0.1 && a.length >= 2) { x = a[0]; y = a[1]; }
+    return [x, y];
+  }
+
+  let turnLatch = false;
+  const SNAP = Math.PI / 6;
+  const SPEED = 6.5;
+  let axisReport = "no controller data";
+
+  function vrInput(dt) {
+    const session = renderer.xr.getSession();
+    if (!session) return;
+
+    let mx = 0, mz = 0, lift = 0, turn = 0;
+    const lines = [];
+
+    for (const src of session.inputSources) {
+      if (!src.gamepad || !src.gamepad.axes) continue;
+      const a = src.gamepad.axes;
+      const s = stick(src.gamepad);
+      lines.push(
+        (src.handedness || "?") + " raw[" +
+        Array.prototype.map.call(a, v => v.toFixed(2)).join(", ") + "]"
+      );
+      if (src.handedness === "right") {
+        turn = Math.abs(s[0]) > 0.7 ? Math.sign(s[0]) : 0;
+        if (Math.abs(s[1]) > 0.15) lift = -s[1];
+      } else {
+        if (Math.abs(s[0]) > 0.15) mx = s[0];
+        if (Math.abs(s[1]) > 0.15) mz = s[1];
+      }
+    }
+    if (lines.length) axisReport = lines.join("\n");
+
+    if (turn !== 0 && !turnLatch) { rotateRig(-turn * SNAP); turnLatch = true; }
+    if (turn === 0) turnLatch = false;
+
+    if (mx || mz) glide(mx, mz, SPEED * dt);
+    if (lift) rig.position.y += lift * SPEED * dt;
+  }
+
+  // =================================================================
+  // Wrist readout — temporary. Tells us exactly what your controllers
+  // report so the stick mapping stops being guesswork.
+  // =================================================================
+  const panelCanvas = document.createElement("canvas");
+  panelCanvas.width = 512; panelCanvas.height = 160;
+  const panelTex = new THREE.CanvasTexture(panelCanvas);
+  const panel = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.28, 0.0875),
+    new THREE.MeshBasicMaterial({ map: panelTex, transparent: true, opacity: 0.75, depthWrite: false })
+  );
+  panel.position.set(0, 0.05, -0.12);
+  panel.rotation.x = -Math.PI / 4;
+  controllers[0].add(panel);
+
+  let panelTick = 0;
+  function drawPanel() {
+    const g = panelCanvas.getContext("2d");
+    g.clearRect(0, 0, 512, 160);
+    g.fillStyle = "rgba(5,6,10,0.8)";
+    g.fillRect(0, 0, 512, 160);
+    g.fillStyle = "#8fa3c4";
+    g.font = "22px ui-monospace, monospace";
+    axisReport.split("\n").forEach(function (line, i) {
+      g.fillText(line, 14, 40 + i * 34);
+    });
+    panelTex.needsUpdate = true;
+  }
+
+  // =================================================================
+  // Desktop controls
+  // =================================================================
+  const keys = Object.create(null);
+  addEventListener("keydown", e => { keys[e.code] = true; });
+  addEventListener("keyup", e => { keys[e.code] = false; });
+
+  let yaw = 0, pitch = 0, dragging = false, lx = 0, ly = 0;
+  const cv = renderer.domElement;
+  cv.addEventListener("pointerdown", e => { dragging = true; lx = e.clientX; ly = e.clientY; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener("pointerup", () => { dragging = false; });
+  cv.addEventListener("pointermove", e => {
+    if (!dragging) return;
+    yaw -= (e.clientX - lx) * 0.0032;
+    pitch -= (e.clientY - ly) * 0.0032;
+    pitch = Math.max(-1.35, Math.min(1.35, pitch));
+    lx = e.clientX; ly = e.clientY;
+  });
+
+  function desktopInput(dt) {
+    camera.rotation.set(pitch, yaw, 0, "YXZ");
+    const speed = (keys.ShiftLeft || keys.ShiftRight ? 16 : 6) * dt;
+    let f = 0, s = 0;
+    if (keys.KeyW || keys.ArrowUp) f -= 1;
+    if (keys.KeyS || keys.ArrowDown) f += 1;
+    if (keys.KeyA || keys.ArrowLeft) s -= 1;
+    if (keys.KeyD || keys.ArrowRight) s += 1;
+    if (f || s) glide(s, f, speed);
+    if (keys.KeyE) rig.position.y += speed;
+    if (keys.KeyQ) rig.position.y -= speed;
+  }
+
+  // =================================================================
+  // Loop
+  // =================================================================
+  function animateLayer(layer, t, amp, rate) {
+    const p = layer.geometry.attributes.position;
+    const home = layer.userData.home;
+    const seed = layer.userData.seed;
+    for (let i = 0; i < seed.length; i++) {
+      const o = i * 3, s = seed[i];
+      p.array[o]   = home[o]   + Math.sin(t * rate + s) * amp;
+      p.array[o+1] = home[o+1] + Math.cos(t * rate * 0.8 + s) * amp;
+      p.array[o+2] = home[o+2] + Math.sin(t * rate * 0.6 + s * 1.7) * amp;
+    }
+    p.needsUpdate = true;
+  }
+
+  const clock = new THREE.Clock();
+  renderer.setAnimationLoop(function () {
+    const dt = Math.min(clock.getDelta(), 0.1);
+    const t = clock.elapsedTime;
+
+    if (renderer.xr.isPresenting) {
+      vrInput(dt);
+      updateAim();
+      if (++panelTick % 6 === 0) drawPanel();
+    } else {
+      desktopInput(dt);
+    }
+
+    FAR.rotation.y += dt * 0.004;
+    animateLayer(MID, t, 0.5, 0.35);
+    animateLayer(NEAR, t, 1.15, 0.5);
+    if (marker.visible) {
+      const pulse = 1 + Math.sin(t * 6) * 0.08;
+      marker.scale.setScalar(pulse);
+    }
+
+    renderer.render(scene, camera);
+  });
+
+  addEventListener("resize", function () {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // =================================================================
+  // Enter VR
+  // =================================================================
+  const btn = document.getElementById("enter");
+  if (!navigator.xr) {
+    btn.textContent = "no webxr in this browser";
+  } else {
+    navigator.xr.isSessionSupported("immersive-vr").then(function (ok) {
+      if (!ok) { btn.textContent = "no headset detected"; return; }
+      btn.disabled = false;
+      btn.textContent = "enter vr";
+    }).catch(function () { btn.textContent = "webxr blocked here"; });
+  }
+
+  btn.addEventListener("click", function () {
+    if (renderer.xr.isPresenting) { renderer.xr.getSession().end(); return; }
+    navigator.xr.requestSession("immersive-vr", {
+      optionalFeatures: ["local-floor", "bounded-floor"]
+    }).then(function (session) {
+      btn.textContent = "exit vr";
+      session.addEventListener("end", function () { btn.textContent = "enter vr"; });
+      renderer.xr.setSession(session);
+    }).catch(function (err) {
+      btn.textContent = "couldn't start: " + err.name;
+    });
+  });
+})();
+</script>
+</body>
+</html>
